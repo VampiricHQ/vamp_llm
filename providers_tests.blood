@@ -1,0 +1,146 @@
+namespace vamp_llm
+
+priv const OPENAI_REPLY: str = r#"{"id":"run-1","model":"snapshot","choices":[{"index":0,"message":{"role":"assistant","content":"A pear.","refusal":null},"finish_reason":"stop"}]}"#
+priv const ANTHROPIC_REPLY: str = r#"{"type":"message","role":"assistant","content":[{"type":"text","text":"A "},{"type":"text","text":"pear."}],"stop_reason":"end_turn","usage":{"output_tokens":4}}"#
+
+priv fn hosted(protocol: Protocol) -> Provider {
+    let endpoint = match protocol {
+        .OpenAI => "https://gateway.example.invalid:8443/api/v1/chat/completions",
+        .Anthropic => "https://messages.example.invalid/v1/messages",
+    }
+    Provider { protocol, endpoint, model: "orchard/pear-2.5:fast" }
+}
+
+priv fn conversation() -> Vec<Message> {
+    [
+        .{ role: .System, content: "Answer briefly." },
+        .{ role: .User, content: "Pick a fruit." },
+        .{ role: .Assistant, content: "An apple." },
+        .{ role: .User, content: "Another?\n\"Green\"." },
+    ]
+}
+
+test "a compatible gateway receives one bearer-authenticated Chat Completions request" {
+    provide { http.Client.Stub(.{}) } {
+        http.ClientStubCtrl.on_post("/api/v1/chat/completions", 200, OPENAI_REPLY)
+        let provider = hosted(.OpenAI)
+        let result = chat_with(provider, "fictional-key", conversation())?
+        assert result.role == .Assistant && result.content == "A pear."
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1 && http.ClientStubCtrl.open_body_count() == 0
+        let req = requests[0]
+        assert req.url == provider.endpoint && req.method == .Post
+        assert req.headers.get("Authorization") == .Some("Bearer fictional-key")
+        assert !req.headers.contains("x-api-key") && !req.headers.contains("anthropic-version")
+        assert req.body.default_content_type() == .Some("application/json")
+        let expected = r#"{"model":"orchard/pear-2.5:fast","messages":[{"role":"system","content":"Answer briefly."},{"role":"user","content":"Pick a fruit."},{"role":"assistant","content":"An apple."},{"role":"user","content":"Another?\n\"Green\"."}],"stream":false}"#
+        assert req.body == .Json { data: expected }
+        assert req.timeout.connect_ms == 2000 && req.timeout.total_ms == 60000
+        assert req.timeout.headers_ms == 55000 && req.timeout.idle_ms == 5000
+        assert req.max_response_bytes == 262144
+    }
+}
+
+test "Anthropic sends the system instruction separately and joins text blocks in order" {
+    provide { http.Client.Stub(.{}) } {
+        http.ClientStubCtrl.on_post("/v1/messages", 200, ANTHROPIC_REPLY)
+        let provider = hosted(.Anthropic)
+        let result = chat_with(provider, "fictional-key", conversation())?
+        assert result.role == .Assistant && result.content == "A pear."
+        let _ = chat_with(provider, "another-key", [prompt()])?
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2 && http.ClientStubCtrl.open_body_count() == 0
+        let req = requests[0]
+        assert req.url == provider.endpoint && req.method == .Post
+        assert req.headers.get("x-api-key") == .Some("fictional-key")
+        assert req.headers.get("anthropic-version") == .Some("2023-06-01")
+        assert !req.headers.contains("Authorization")
+        let expected = r#"{"model":"orchard/pear-2.5:fast","max_tokens":1024,"system":"Answer briefly.","messages":[{"role":"user","content":"Pick a fruit."},{"role":"assistant","content":"An apple."},{"role":"user","content":"Another?\n\"Green\"."}],"stream":false}"#
+        assert req.body == .Json { data: expected }
+        let plain = r#"{"model":"orchard/pear-2.5:fast","max_tokens":1024,"messages":[{"role":"user","content":"Pick a fruit."}],"stream":false}"#
+        assert requests[1].body == .Json { data: plain }
+        assert requests[1].headers.get("x-api-key") == .Some("another-key")
+    }
+}
+
+test "hosted requests require a trusted HTTPS endpoint and visible ASCII credentials" {
+    provide { http.Client.Stub(.{}) } {
+        for protocol in [Protocol.OpenAI, Protocol.Anthropic] {
+            for endpoint in ["", "http://api.example.invalid/", "https://", "https://user@api.example.invalid/",
+                "https://localhost/v1", "https://api.localhost/v1", "https://127.0.0.1/", "https://[::1]/",
+                "https://api.example.invalid:0/v1", "https://api.example.invalid/v1?token=private",
+                "https://api.example.invalid/v1#frag", "https://foo..invalid/", "https://example.invalid/\r\n",
+                "https://api.example.invalid\\path", "https://bad host.invalid/", std.text.repeat("x", 2049)] {
+                let provider = Provider { protocol, endpoint: endpoint.clone(), model: "demo" }
+                assert (try chat_with(provider, "fictional", [prompt()])) is .Err(.InvalidEndpoint)
+            }
+            for key in ["", " ", "bad key", "tab\t", "key\r\n", "clé", std.text.repeat("x", 4097)] {
+                assert (try chat_with(hosted(protocol), key, [prompt()])) is .Err(.InvalidCredentials)
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "hosted protocols enforce model, history and encoded size limits before sending" {
+    provide { http.Client.Stub(.{}) } {
+        for protocol in [Protocol.OpenAI, Protocol.Anthropic] {
+            for model in ["", " ", "x\ny", "https://models.invalid/example", std.text.repeat("x", 257)] {
+                let bad = hosted(protocol)
+                bad.model = model.clone()
+                assert (try chat_with(bad, "fictional", [prompt()])) is .Err(.InvalidModel)
+            }
+            let provider = hosted(protocol)
+            assert (try chat_with(provider, "fictional", [prompt(), prompt()])) is .Err(.InvalidHistory)
+            let escaped = Message { role: .User, content: std.text.repeat("\u{1}", 12000) }
+            assert (try chat_with(provider, "fictional", [escaped])) is .Err(.RequestTooLarge)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+priv fn hosted_error(protocol: Protocol, status: u16, body: str, expected: ChatError) {
+    provide { http.Client.Stub(.{}) } {
+        http.ClientStubCtrl.on_post("/v1/chat", status, body)
+        let provider = Provider { protocol, endpoint: "https://api.example.invalid/v1/chat", model: "demo" }
+        assert (try chat_with(provider, "fictional", [prompt()])) == .Err(expected)
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "only complete plain text from one assistant choice is accepted" {
+    for body in ["", "{}", "not JSON", r#"{"choices":[]}"#, "$OPENAI_REPLY\n$OPENAI_REPLY",
+        r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"A"}},{"finish_reason":"stop","message":{"role":"assistant","content":"B"}}]}"#,
+        OPENAI_REPLY.replace("assistant", "user"), OPENAI_REPLY.replace("A pear.", "  "),
+        OPENAI_REPLY.replace("\"A pear.\"", "null"), OPENAI_REPLY.replace("\"refusal\":null", "\"refusal\":\"no\""),
+        OPENAI_REPLY.replace("\"refusal\":null", "\"tool_calls\":[{}]"),
+        OPENAI_REPLY.replace("\"refusal\":null", "\"function_call\":{}"),
+        OPENAI_REPLY.replace("\"choices\":", "\"error\":{},\"choices\":")] {
+        hosted_error(.OpenAI, 200, body, .InvalidResponse)
+    }
+    for reason in ["length", "content_filter", "tool_calls"] {
+        hosted_error(.OpenAI, 200, OPENAI_REPLY.replace("stop", reason), .Incomplete)
+    }
+    hosted_error(.OpenAI, 200, OPENAI_REPLY.replace("A pear.", std.text.repeat("x", 16385)), .ResponseTooLarge)
+}
+
+test "Anthropic rejects mixed content, tool actions and truncated responses" {
+    for body in ["{}", ANTHROPIC_REPLY.replace("assistant", "user"), ANTHROPIC_REPLY.replace("message", "error"),
+        ANTHROPIC_REPLY.replace("\"type\":\"text\"", "\"type\":\"tool_use\""),
+        ANTHROPIC_REPLY.replace("\"usage\":", "\"error\":")] {
+        hosted_error(.Anthropic, 200, body, .InvalidResponse)
+    }
+    hosted_error(.Anthropic, 200, ANTHROPIC_REPLY.replace("end_turn", "max_tokens"), .Incomplete)
+    hosted_error(.Anthropic, 200, ANTHROPIC_REPLY.replace("pear.", std.text.repeat("x", 16383)), .ResponseTooLarge)
+}
+
+test "hosted failures cannot trigger a redirect, a retry or an Ollama fallback" {
+    for protocol in [Protocol.OpenAI, Protocol.Anthropic] {
+        hosted_error(protocol, 307, "private redirect", .Rejected { status: 307 })
+        hosted_error(protocol, 401, "private failure", .Rejected { status: 401 })
+        hosted_error(protocol, 429, "private failure", .Unavailable { status: 429 })
+        hosted_error(protocol, 503, "private failure", .Unavailable { status: 503 })
+        hosted_error(protocol, 200, std.text.repeat("x", 262145), .ResponseTooLarge)
+    }
+}

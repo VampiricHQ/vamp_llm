@@ -1,0 +1,180 @@
+namespace vamp_llm
+
+/// The wire format used by a hosted provider or a compatible gateway.
+@derive(Copy, Eq)
+pub enum Protocol { OpenAI, Anthropic }
+
+/// Configure these values on the server. The endpoint is a full HTTPS URL.
+pub struct Provider {
+    pub protocol: Protocol
+    pub endpoint: str
+    pub model: str
+}
+
+/// Implement these pure translations to add a different JSON chat API.
+/// The client handles history validation, transport, limits and status codes.
+pub trait Adapter {
+    fn credentials(adapter: Self, api_key: str) -> http.ClientHeaders fails { ChatError }
+    fn encode_request(adapter: Self, model: str, messages: [Message]) -> str fails { ChatError }
+    fn decode_reply(adapter: Self, response: http.ClientResponse) -> str fails { ChatError }
+}
+
+priv fn valid_endpoint(endpoint: str) -> bool {
+    if endpoint.len() > 2048 || !endpoint.starts_with("https://") ||
+        endpoint.contains("?") || endpoint.contains("#") || endpoint.contains("\\") { return false }
+    let url = http.parse_url(endpoint) ?? return false
+    if url.scheme != .Https || url.host.len() > 253 || url.host.ends_with(".localhost") { return false }
+    let labels = url.host.split(".")
+    if labels.len() < 2 { return false }
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' { return false }
+        }
+    }
+    // DNS names only. The live HTTP client also rejects non-public addresses after lookup.
+    std.text.is_ascii_alpha(labels[labels.len() - 1].byte(0))
+}
+
+priv fn hosted_name(model: str) -> bool {
+    if model.is_empty() || model.len() > 256 || model.contains("://") { return false }
+    for i in 0..model.len() {
+        let b = model.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' && b != '_' &&
+            b != '/' && b != ':' && b != '@' { return false }
+    }
+    true
+}
+
+/// Send a single HTTPS request using an app-defined adapter and server configuration.
+pub fn chat_using<A: Adapter>(adapter: A, endpoint: str, model: str, api_key: str, messages: [Message])
+    -> Message needs { http.Client } fails { ChatError } {
+    if !valid_endpoint(endpoint) { fail .InvalidEndpoint }
+    if !hosted_name(model) { fail .InvalidModel }
+    if api_key.is_empty() || api_key.len() > 4096 { fail .InvalidCredentials }
+    for i in 0..api_key.len() {
+        let b = api_key.byte(i)
+        if b <= 32 || b >= 127 { fail .InvalidCredentials }
+    }
+    validate_history(messages)?
+    let body = Adapter.encode_request(adapter, model, messages)?
+    defer std.text.zeroize(mut body)
+    let headers = Adapter.credentials(adapter, api_key)?
+    let response = send(endpoint, move headers, body)?
+    assistant(Adapter.decode_reply(adapter, response)?)?
+}
+
+/// Supply a server-side key for the selected provider. No implicit fallback or retry.
+pub fn chat_with(provider: Provider, api_key: str, messages: [Message]) -> Message
+    needs { http.Client } fails { ChatError } {
+    chat_using(provider.protocol, provider.endpoint, provider.model, api_key, messages)?
+}
+
+impl Adapter for Protocol {
+    fn credentials(protocol: Self, api_key: str) -> http.ClientHeaders fails { ChatError } {
+        let headers = http.ClientHeaders.new()
+        match protocol {
+            .OpenAI => {
+                let bearer = "Bearer $api_key"
+                defer std.text.zeroize(mut bearer)
+                headers.set("Authorization", bearer) ?? fail ChatError.InvalidCredentials
+            },
+            .Anthropic => {
+                headers.set("x-api-key", api_key) ?? fail ChatError.InvalidCredentials
+                headers.set("anthropic-version", "2023-06-01") ?? fail ChatError.InvalidCredentials
+            },
+        }
+        headers
+    }
+
+    fn encode_request(protocol: Self, model: str, messages: [Message]) -> str fails { ChatError } {
+        match protocol {
+            .OpenAI => messages_json(model, messages),
+            .Anthropic => {
+                let request = AnthropicRequest { model: model.clone(), messages: [] }
+                for message in messages {
+                    if message.role == .System { request.system = message.content.clone() }
+                    else { request.messages.push(message.clone()) }
+                }
+                std.json.encode(request)
+            },
+        }
+    }
+
+    fn decode_reply(protocol: Self, response: http.ClientResponse) -> str fails { ChatError } {
+        match protocol {
+            .OpenAI => openai_text(response)?,
+            .Anthropic => anthropic_text(response)?,
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct ChatCompletion {
+    choices: Vec<Choice>
+    error: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct Choice {
+    finish_reason: str
+    message: CompletionMessage
+}
+
+@derive(std.Json)
+priv struct CompletionMessage {
+    role: Role
+    content: Option<str> = .None
+    refusal: Option<str> = .None
+    tool_calls: Option<Vec<std.json.Value>> = .None
+    function_call: Option<std.json.Value> = .None
+}
+
+priv fn openai_text(response: http.ClientResponse) -> str fails { ChatError } {
+    let reply = response.json<ChatCompletion>() ?? fail ChatError.InvalidResponse
+    if reply.error is .Some || reply.choices.len() != 1 { fail .InvalidResponse }
+    let choice = reply.choices[0]
+    if choice.finish_reason != "stop" { fail .Incomplete }
+    let message = choice.message
+    if message.role != .Assistant || message.refusal is .Some || message.function_call is .Some ||
+        !(message.tool_calls ?? []).is_empty() { fail .InvalidResponse }
+    message.content.clone() ?? fail ChatError.InvalidResponse
+}
+
+@derive(std.Json)
+priv struct AnthropicRequest {
+    model: str
+    max_tokens: u32 = 1024
+    @std.Json(omit_empty) system: str = ""
+    messages: Vec<Message>
+    stream: bool = false
+}
+
+@derive(std.Json)
+priv struct AnthropicReply {
+    @std.Json(rename: "type") kind: str
+    role: Role
+    content: Vec<ContentBlock>
+    stop_reason: str
+    error: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct ContentBlock {
+    @std.Json(rename: "type") kind: str
+    text: str
+}
+
+priv fn anthropic_text(response: http.ClientResponse) -> str fails { ChatError } {
+    let reply = response.json<AnthropicReply>() ?? fail ChatError.InvalidResponse
+    if reply.error is .Some || reply.kind != "message" || reply.role != .Assistant { fail .InvalidResponse }
+    if reply.stop_reason != "end_turn" { fail .Incomplete }
+    let content = ""
+    for block in reply.content {
+        if block.kind != "text" { fail .InvalidResponse }
+        if content.len() + block.text.len() > 16_384 { fail .ResponseTooLarge }
+        content.push(block.text)
+    }
+    content
+}

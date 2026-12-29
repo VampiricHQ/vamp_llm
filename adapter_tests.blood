@@ -1,0 +1,55 @@
+namespace vamp_llm
+
+// A fictional, single-turn API to illustrate adapting a different wire format.
+// Copy this implementation into an app's namespace and map its own JSON fields.
+@derive(Copy)
+priv struct Orchard {}
+
+@derive(std.Json)
+priv struct OrchardRequest {
+    engine: str
+    question: str
+}
+
+@derive(std.Json)
+priv struct OrchardReply {
+    complete: bool
+    answer: str
+}
+
+impl vamp_llm.Adapter for Orchard {
+    fn credentials(_adapter: Self, api_key: str) -> http.ClientHeaders fails { vamp_llm.ChatError } {
+        let headers = http.ClientHeaders.new()
+        headers.set("X-Orchard-Key", api_key) ?? fail vamp_llm.ChatError.InvalidCredentials
+        headers
+    }
+
+    fn encode_request(_adapter: Self, model: str, messages: [vamp_llm.Message]) -> str fails { vamp_llm.ChatError } {
+        if messages.len() != 1 { fail .InvalidHistory }
+        std.json.encode(OrchardRequest { engine: model.clone(), question: messages[0].content.clone() })
+    }
+
+    fn decode_reply(_adapter: Self, response: http.ClientResponse) -> str fails { vamp_llm.ChatError } {
+        let reply = response.json<OrchardReply>() ?? fail vamp_llm.ChatError.InvalidResponse
+        if !reply.complete { fail .Incomplete }
+        reply.answer
+    }
+}
+
+test "an app can add a JSON protocol without replacing validation or transport" {
+    provide { http.Client.Stub(.{}) } {
+        http.ClientStubCtrl.on_post("/ask", 200, r#"{"complete":true,"answer":"A pear."}"#)
+        let endpoint = "https://orchard.example.invalid/ask"
+        let user = vamp_llm.Message { role: .User, content: "Pick a fruit." }
+        let result = vamp_llm.chat_using(Orchard {}, endpoint, "demo", "fictional", [user.clone()])?
+        assert result.role == .Assistant && result.content == "A pear."
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1 && requests[0].url == endpoint
+        assert requests[0].body == .Json { data: r#"{"engine":"demo","question":"Pick a fruit."}"# }
+        assert requests[0].headers.get("X-Orchard-Key") == .Some("fictional")
+        assert !requests[0].headers.contains("Authorization")
+        let extra = vamp_llm.Message { role: .System, content: "Be brief." }
+        assert (try vamp_llm.chat_using(Orchard {}, endpoint, "demo", "fictional", [extra, user])) is .Err(.InvalidHistory)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}

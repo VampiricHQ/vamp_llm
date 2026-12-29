@@ -13,7 +13,7 @@ pub struct Message {
 /// Provider text, prompts, model names and transport details never enter a failure.
 @derive(Copy, Eq)
 pub enum ChatError {
-    InvalidModel, InvalidHistory, RequestTooLarge,
+    InvalidEndpoint, InvalidCredentials, InvalidModel, InvalidHistory, RequestTooLarge,
     Transport, Timeout, Rejected { status: u16 }, Unavailable { status: u16 },
     ResponseTooLarge, InvalidResponse, Incomplete,
 }
@@ -59,11 +59,9 @@ priv fn local_name(model: str) -> bool {
     true
 }
 
-priv fn request_body(model: str, messages: [Message]) -> str fails { ChatError } {
-    if !local_name(model) { fail .InvalidModel }
+priv fn validate_history(messages: [Message]) fails { ChatError } {
     if messages.len() == 0 { fail .InvalidHistory }
     if messages.len() > 32 { fail .RequestTooLarge }
-    let request = Request { model: model.clone(), messages: [] }
     let remaining = 65_536u64
     let next = Role.User
     for i in 0..messages.len() {
@@ -77,19 +75,20 @@ priv fn request_body(model: str, messages: [Message]) -> str fails { ChatError }
             next = if next == .User { Role.Assistant } else { Role.User }
         }
         remaining -= message.content.len()
-        request.messages.push(message.clone())
     }
     if next != .Assistant { fail .InvalidHistory }
-    let body = std.json.encode(request)
-    if body.len() > 65_536 { fail .RequestTooLarge }
-    body
 }
 
-/// Send one non-streaming turn. The caller owns the full conversation history.
-pub fn chat(model: str, messages: [Message]) -> Message needs { http.Client } fails { ChatError } {
-    let body = request_body(model, messages)?
-    defer std.text.zeroize(mut body)
-    let request = http.ClientRequest.post("http://127.0.0.1:11434/api/chat")
+priv fn messages_json(model: str, messages: [Message]) -> str {
+    let request = Request { model: model.clone(), messages: [] }
+    for message in messages { request.messages.push(message.clone()) }
+    std.json.encode(request)
+}
+
+priv fn send(endpoint: str, move headers: http.ClientHeaders, body: str) -> http.ClientResponse
+    needs { http.Client } fails { ChatError } {
+    if body.len() > 65_536 { fail .RequestTooLarge }
+    let request = http.ClientRequest { method: .Post, url: endpoint.clone(), headers: move headers }
         .with_json_body(body)
         .with_timeout(.{ connect_ms: 2000, headers_ms: 55000, idle_ms: 5000, total_ms: 60000 })
         .with_max_response_bytes(262_144)
@@ -101,15 +100,29 @@ pub fn chat(model: str, messages: [Message]) -> Message needs { http.Client } fa
     let status = response.status
     if status == 429 || status >= 500 { fail .Unavailable { status } }
     if status != 200 { fail .Rejected { status } }
+    response
+}
+
+priv fn assistant(move content: str) -> Message fails { ChatError } {
+    if content.len() > 16_384 { fail .ResponseTooLarge }
+    if content.trim().is_empty() { fail .InvalidResponse }
+    Message { role: .Assistant, content: move content }
+}
+
+/// Send one non-streaming turn to the fixed Ollama loopback address.
+pub fn chat(model: str, messages: [Message]) -> Message needs { http.Client } fails { ChatError } {
+    if !local_name(model) { fail .InvalidModel }
+    validate_history(messages)?
+    let body = messages_json(model, messages)
+    defer std.text.zeroize(mut body)
+    let response = send("http://127.0.0.1:11434/api/chat", http.ClientHeaders.new(), body)?
     let reply = response.json<Response>() ?? fail ChatError.InvalidResponse
     if reply.error is .Some || reply.remote_model is .Some || reply.remote_host is .Some ||
         reply.model != model || reply.message.role != .Assistant || !reply.message.tool_calls.is_empty() {
         fail .InvalidResponse
     }
     if !reply.done || (reply.done_reason ?? "stop") != "stop" { fail .Incomplete }
-    if reply.message.content.len() > 16_384 { fail .ResponseTooLarge }
-    if reply.message.content.trim().is_empty() { fail .InvalidResponse }
-    Message { role: .Assistant, content: reply.message.content }
+    assistant(reply.message.content)?
 }
 
 /// The cleartext and private-address permissions apply only to this fixed loopback call.

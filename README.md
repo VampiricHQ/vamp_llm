@@ -1,50 +1,83 @@
 # vamp_llm
 
-A small Blood 0.0.24 chat client for [Ollama's chat API](https://docs.ollama.com/api/chat). It supports the [RubyLLM chat workflow](https://rubyllm.com/chat/) of system instructions and successive user and assistant turns. Your application supplies the history on every call and decides which turns to retain. The adapter returns one plain-text assistant message. It has no global conversation state.
-
-**Use synthetic data for evaluation.** A loopback endpoint can still route prompts to [Ollama Cloud](https://docs.ollama.com/api/introduction). Use a trusted, local-only daemon with an already installed model. [Disable cloud features](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features) on the daemon with `OLLAMA_NO_CLOUD=1`, restart it and confirm the setting in its logs. Pick the model in server-side configuration. The client rejects model names containing `cloud` and responses declaring an upstream model or host. Aliases can obscure remote routing, and a response check happens after the prompt has been sent.
+Draft a support reply, summarize a ticket or answer a question inside a Vampiric app. Pass a model and a conversation to `vamp_llm.chat_with` and get one plain-text assistant message back. Your app chooses the provider, supplies its own key and decides which turns to keep. The extension runs on Blood 0.0.24.
 
 ## Install
 
-From a generated Vampiric app, use the tagged package.
+In a generated Vampiric app, preview the changes and add the service.
 
 ```sh
-blood pkg add github:maplepreneur/vamp_llm@v0.0.1 --caps Clock,Fs,Net,Process,Random,Scheduler
+vamp add llm --dry-run --json
+vamp add llm
 vamp check
 vamp test
 ```
 
-For a local copy, put `package.blood` and `chat.blood` in `vendor/vamp_llm/`, add `"vendor/vamp_llm"` to the app's workspace members and retain the generated HTTP grants. Use `blood pkg add ./vendor/vamp_llm --caps Clock,Fs,Net,Process,Random,Scheduler` in place of the Git command.
+This creates `app/services/vamp_llm.blood`. To install the package alone, use `blood pkg add github:maplepreneur/vamp_llm@v0.0.2 --caps Clock,Fs,Net,Process,Random,Scheduler`.
 
-## Exercise one turn offline
+For a local checkout, copy `package.blood`, `chat.blood` and `providers.blood` into `vendor/vamp_llm/`. Add `"vendor/vamp_llm"` to your workspace members, retain the generated HTTP grants and run `blood pkg add ./vendor/vamp_llm --caps Clock,Fs,Net,Process,Random,Scheduler`.
 
-In a test in your app's namespace, provide the HTTP stub. The name `orchard:2b` and reply below are fictional.
+## Draft a support reply
+
+Put this function and test under your app's namespace. The test uses a fictional provider, a dummy key and an HTTP stub. Run it with `vamp test` without sending anything to a provider.
 
 ```blood
-test "a follow-up sends only this conversation" {
+priv fn draft_reply(provider: vamp_llm.Provider, api_key: str, ticket: str) -> str
+    needs { http.Client } fails { vamp_llm.ChatError } {
+    let reply = vamp_llm.chat_with(provider, api_key, [
+        .{ role: .System, content: "Draft a short reply. Ask for any missing details." },
+        .{ role: .User, content: ticket.clone() },
+    ])?
+    reply.content
+}
+
+test "support agents can review the draft before sending" {
     provide { http.Client.Stub(.{}) } {
-        http.ClientStubCtrl.on_post("/api/chat", 200,
-            r#"{"model":"orchard:2b","message":{"role":"assistant","content":"A pear."},"done":true,"done_reason":"stop"}"#)
-        let answer = vamp_llm.chat("orchard:2b", [
-            .{ role: .System, content: "Answer briefly." },
-            .{ role: .User, content: "Pick a fruit." },
-            .{ role: .Assistant, content: "An apple." },
-            .{ role: .User, content: "Another?" },
-        ])?
-        assert answer.role == .Assistant && answer.content == "A pear."
+        let provider = vamp_llm.Provider {
+            protocol: .OpenAI,
+            endpoint: "https://api.example.invalid/v1/chat/completions",
+            model: "demo",
+        }
+        http.ClientStubCtrl.on_post("/v1/chat/completions", 200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"Which browser are you using?"},"finish_reason":"stop"}]}"#)
+        let draft = draft_reply(provider, "fictional-key", "The sign-in page is blank.")?
+        assert draft == "Which browser are you using?"
         assert http.ClientStubCtrl.request_count() == 1
     }
 }
 ```
 
-## Connect an evaluation worker
+For a live call, use your server's single-hop `http.Client.Live` with its default TLS and private-address checks. Load the key from your app's server-side secret store. Replace the example endpoint and model with values from the same provider account. Only the ticket text should come from the user. The configured host receives the key and every supplied message.
 
-Call `vamp_llm.loopback_chat(model, messages)` from a worker with `std.sys.Net`, `std.sys.Clock`, `std.sys.Poll`, `std.sys.Random` and `std.sys.TlsRoots`. This wrapper scopes `http.LiteralLookup` and a single-hop `http.ClientFetch` to the fixed `http://127.0.0.1:11434/api/chat` request. Other HTTP clients keep their existing transport settings. The default `http.Client.Live` disallows cleartext requests and private IPs. Use `vamp_llm.chat` directly with an injected stub for tests.
+| Provider | Protocol | Full HTTPS endpoint | Request |
+| --- | --- | --- | --- |
+| [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat) | `.OpenAI` | `https://api.openai.com/v1/chat/completions` | Bearer token and a `messages` array |
+| Compatible server or gateway | `.OpenAI` | Your gateway's full Chat Completions URL | Same format, including the optional system role |
+| [Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create) | `.Anthropic` | `https://api.anthropic.com/v1/messages` | `x-api-key`, API version `2023-06-01`, optional top-level `system` and `max_tokens: 1024` |
 
-- Supply a simple ASCII model name with an optional tag, up to 128 bytes. The returned model must match exactly. Use an explicit tag if your daemon normalizes names.
-- Start with an optional system message. Alternate user and assistant messages and finish with a user message. The package accepts up to 32 messages of 16 KiB each. The encoded request must fit in 64 KiB.
-- The client sets `stream: false`, a two-second connection limit, a 55-second response header limit, a five-second idle limit and a 60-second total limit. The response must fit in 256 KiB. Assistant text is capped at 16 KiB.
-- Handle `ChatError` in the caller. Invalid history and invalid model selectors fail before sending. Transport failures, timeouts, unavailable services, rejected requests, incomplete answers and malformed responses carry no raw prompt or provider text. No automatic retry, redirect, model download, credential lookup or tool execution occurs.
-- Keep every conversation scoped to the authorized tenant and user. Render returned content as untrusted text. The package handles no storage, streaming, media, tools, inference hosting or provider switching.
+Use a model that supports the selected format. The OpenAI adapter expects one choice with a `stop` finish reason. The Anthropic adapter joins text blocks in order and expects `end_turn`. A provider may return a different model identifier for a pinned version or alias. Streaming, tools, media, embeddings and the OpenAI Responses API are outside these adapters.
 
-Run `blood check`, `blood lint` and `blood test` here. Tests use HTTP stubs only. They require no running daemon or model and provide no live inference measurements.
+## Add a different API
+
+Implement `vamp_llm.Adapter` in your app for a different header-authenticated JSON POST API. [The working Orchard example](adapter_tests.blood) maps one user turn to a fictional provider's question field.
+
+- `credentials` builds validated `http.ClientHeaders` from the key.
+- `encode_request` converts the model and validated conversation into the provider's JSON body.
+- `decode_reply` checks a successful response for completeness and returns only assistant text.
+
+Call `vamp_llm.chat_using(adapter, endpoint, model, api_key, messages)`. Your adapter uses the same input checks, HTTP limits and error handling as the built-in protocols.
+
+## Run Ollama locally
+
+Use `vamp_llm.loopback_chat(model, messages)` from a worker with `std.sys.Net`, `std.sys.Clock`, `std.sys.Poll`, `std.sys.Random` and `std.sys.TlsRoots`. This wrapper enables cleartext and private addresses only for [Ollama's chat API](https://docs.ollama.com/api/chat) at `http://127.0.0.1:11434/api/chat`. For offline tests call `vamp_llm.chat(model, messages)` with an HTTP stub. Neither function sends an API key.
+
+Use synthetic data for evaluation. A loopback daemon can still route prompts to [Ollama Cloud](https://docs.ollama.com/api/introduction). [Disable cloud features](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features) with `OLLAMA_NO_CLOUD=1`, restart the daemon and confirm the setting in its logs. Choose an installed model using a simple ASCII name and optional tag up to 128 bytes. The returned model must match exactly. The adapter rejects names containing `cloud` and replies that declare an upstream model or host. Aliases can obscure remote routing and the response check happens after the prompt is sent.
+
+## Limits and failures
+
+- Start with an optional system message. Alternate user and assistant turns, ending with a user message. To continue the chat, append the returned assistant message and the next user message. Keep each history scoped to its authorized user and tenant.
+- Hosted endpoints require a DNS hostname and HTTPS, up to 2,048 bytes, without userinfo, query or fragment. Keys must be 1–4,096 visible ASCII bytes. Hosted model names accept up to 256 ASCII letters, digits and `.-_/:@` characters. Keep provider selection, model and credentials together in trusted server configuration.
+- Each call accepts up to 32 messages of 16 KiB each, 64 KiB of encoded JSON, a 256 KiB response and 16 KiB of assistant text. Timeouts are two seconds to connect, 55 seconds for headers, five seconds idle and 60 seconds total.
+- Handle `ChatError` in the caller. Invalid input fails before HTTP. Transport errors, timeouts, rejected requests, unavailable services, malformed replies and incomplete answers contain no raw prompt, key or provider text. There are no automatic retries, redirects, alternate providers or model downloads. Treat returned text as untrusted input and review drafts before sending.
+
+Run `blood check`, `blood lint` and `blood test` here to verify the package offline. Tests require no provider account, key or running model.
