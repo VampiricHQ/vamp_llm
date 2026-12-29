@@ -1,0 +1,121 @@
+namespace vamp_llm
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "lowercase")
+pub enum Role { System, User, Assistant }
+
+@derive(std.Json, Eq)
+pub struct Message {
+    pub role: Role
+    pub content: str
+}
+
+/// Provider text, prompts, model names and transport details never enter a failure.
+@derive(Copy, Eq)
+pub enum ChatError {
+    InvalidModel, InvalidHistory, RequestTooLarge,
+    Transport, Timeout, Rejected { status: u16 }, Unavailable { status: u16 },
+    ResponseTooLarge, InvalidResponse, Incomplete,
+}
+
+@derive(std.Json)
+priv struct Request {
+    model: str
+    messages: Vec<Message>
+    stream: bool = false
+}
+
+@derive(std.Json)
+priv struct Answer {
+    role: Role
+    content: str
+    tool_calls: Vec<std.json.Value> = []
+}
+
+@derive(std.Json)
+priv struct Response {
+    model: str
+    message: Answer
+    done: bool
+    done_reason: Option<str> = .None
+    error: Option<str> = .None
+    remote_model: Option<str> = .None
+    remote_host: Option<str> = .None
+}
+
+// Allow a local name and an optional tag. A local alias can still point to a
+// remote model, so also disable cloud features on the daemon itself.
+priv fn local_name(model: str) -> bool {
+    if model.is_empty() || model.len() > 128 || std.text.ascii_lower_str(model).contains("cloud") { return false }
+    let parts = model.split(":")
+    if parts.len() > 2 { return false }
+    for part in parts {
+        if part.is_empty() || !std.text.is_ascii_alnum(part.byte(0)) { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' && b != '_' { return false }
+        }
+    }
+    true
+}
+
+priv fn request_body(model: str, messages: [Message]) -> str fails { ChatError } {
+    if !local_name(model) { fail .InvalidModel }
+    if messages.len() == 0 { fail .InvalidHistory }
+    if messages.len() > 32 { fail .RequestTooLarge }
+    let request = Request { model: model.clone(), messages: [] }
+    let remaining = 65_536u64
+    let next = Role.User
+    for i in 0..messages.len() {
+        let message = messages[i]
+        if message.content.len() > 16_384 || message.content.len() > remaining { fail .RequestTooLarge }
+        if message.content.trim().is_empty() { fail .InvalidHistory }
+        if message.role == .System {
+            if i != 0 { fail .InvalidHistory }
+        } else {
+            if message.role != next { fail .InvalidHistory }
+            next = if next == .User { Role.Assistant } else { Role.User }
+        }
+        remaining -= message.content.len()
+        request.messages.push(message.clone())
+    }
+    if next != .Assistant { fail .InvalidHistory }
+    let body = std.json.encode(request)
+    if body.len() > 65_536 { fail .RequestTooLarge }
+    body
+}
+
+/// Send one non-streaming turn. The caller owns the full conversation history.
+pub fn chat(model: str, messages: [Message]) -> Message needs { http.Client } fails { ChatError } {
+    let body = request_body(model, messages)?
+    defer std.text.zeroize(mut body)
+    let request = http.ClientRequest.post("http://127.0.0.1:11434/api/chat")
+        .with_json_body(body)
+        .with_timeout(.{ connect_ms: 2000, headers_ms: 55000, idle_ms: 5000, total_ms: 60000 })
+        .with_max_response_bytes(262_144)
+    let response = try { http.Client.execute(request)? } catch {
+        http.ClientError.Request { kind: .Timeout { .. }, .. } => fail ChatError.Timeout,
+        http.ClientError.Response { kind: .BodyTooLarge { .. }, .. } => fail ChatError.ResponseTooLarge,
+        _ => fail ChatError.Transport,
+    }
+    let status = response.status
+    if status == 429 || status >= 500 { fail .Unavailable { status } }
+    if status != 200 { fail .Rejected { status } }
+    let reply = response.json<Response>() ?? fail ChatError.InvalidResponse
+    if reply.error is .Some || reply.remote_model is .Some || reply.remote_host is .Some ||
+        reply.model != model || reply.message.role != .Assistant || !reply.message.tool_calls.is_empty() {
+        fail .InvalidResponse
+    }
+    if !reply.done || (reply.done_reason ?? "stop") != "stop" { fail .Incomplete }
+    if reply.message.content.len() > 16_384 { fail .ResponseTooLarge }
+    if reply.message.content.trim().is_empty() { fail .InvalidResponse }
+    Message { role: .Assistant, content: reply.message.content }
+}
+
+/// The cleartext and private-address permissions apply only to this fixed loopback call.
+pub fn loopback_chat(model: str, messages: [Message]) -> Message
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } fails { ChatError } {
+    provide { http.LiteralLookup, http.ClientFetch(.{ allow_http: true, allow_private_ips: true }) } {
+        chat(model, messages)?
+    }
+}

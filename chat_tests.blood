@@ -1,0 +1,123 @@
+namespace vamp_llm
+
+priv const SAMPLE: str = r#"{"model":"orchard:2b","message":{"role":"assistant","content":"A pear."},"done":true,"done_reason":"stop","eval_count":3}"#
+
+test "typed history makes a single non-streaming JSON request to the loopback chat path" {
+    provide { http.Client.Stub(.{}) } {
+        http.ClientStubCtrl.on_post("/api/chat", 200, SAMPLE)
+        let result = chat("orchard:2b", [
+            .{ role: .System, content: "Answer briefly." },
+            .{ role: .User, content: "Pick a fruit." },
+            .{ role: .Assistant, content: "An apple." },
+            .{ role: .User, content: "Another?\n\"Green\"." },
+        ])?
+        assert result.role == .Assistant && result.content == "A pear."
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        let req = requests[0]
+        assert req.url == "http://127.0.0.1:11434/api/chat" && req.method == .Post
+        assert !req.headers.contains("Authorization")
+        assert req.body.default_content_type() == .Some("application/json")
+        let expected = r#"{"model":"orchard:2b","messages":[{"role":"system","content":"Answer briefly."},{"role":"user","content":"Pick a fruit."},{"role":"assistant","content":"An apple."},{"role":"user","content":"Another?\n\"Green\"."}],"stream":false}"#
+        assert req.body == .Json { data: expected }
+        assert req.timeout.connect_ms == 2000 && req.timeout.total_ms == 60000
+        assert req.max_response_bytes == 262144 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+priv fn prompt() -> Message { Message { role: .User, content: "Pick a fruit." } }
+
+test "untagged local names are sent and checked exactly as entered" {
+    provide { http.Client.Stub(.{}) } {
+        http.ClientStubCtrl.on_post("/api/chat", 200, SAMPLE.replace("orchard:2b", "orchard"))
+        let answer = chat("orchard", [prompt()])?
+        assert answer.content == "A pear."
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/api/chat", 200, SAMPLE.replace("orchard:2b", "orchard:latest"))
+        assert (try chat("orchard", [prompt()])) is .Err(.InvalidResponse)
+    }
+}
+
+test "model selectors exclude cloud, registry URLs and invalid tags before HTTP" {
+    provide { http.Client.Stub(.{}) } {
+        for model in ["", " ", "orchard:cloud", "orchard:XL-CLOUD", "orchard-cloud:latest",
+            "https://example.invalid/test", "provider/model", "a:b:c", ":tag", "name:", "a\nb",
+            "demo@alias", std.text.repeat("a", 129)] {
+            assert (try chat(model, [prompt()])) is .Err(.InvalidModel)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "an optional system instruction must precede alternating completed turns and a final user" {
+    provide { http.Client.Stub(.{}) } {
+        let invalid: Vec<Vec<Message>> = [
+            [],
+            [.{ role: .User, content: " \n " }],
+            [.{ role: .System, content: "Be brief." }],
+            [.{ role: .Assistant, content: "Hello." }, prompt()],
+            [prompt(), prompt()],
+            [prompt(), .{ role: .System, content: "Be brief." }, prompt()],
+            [prompt(), .{ role: .Assistant, content: "Hello." }],
+        ]
+        for history in invalid {
+            assert (try chat("orchard:2b", history)) is .Err(.InvalidHistory)
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "limits apply to the history, individual UTF-8 messages and actual JSON after escaping" {
+    provide { http.Client.Stub(.{}) } {
+        let many: Vec<Message> = []
+        for _ in 0..33 { many.push(prompt()) }
+        assert (try chat("orchard:2b", many)) is .Err(.RequestTooLarge)
+        let too_long = Message { role: .User, content: std.text.repeat("é", 8193) }
+        assert (try chat("orchard:2b", [too_long])) is .Err(.RequestTooLarge)
+        let escaped = Message { role: .User, content: std.text.repeat("\u{1}", 12000) }
+        assert (try chat("orchard:2b", [escaped])) is .Err(.RequestTooLarge)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+priv fn assert_error(status: u16, body: str, expected: ChatError) {
+    provide { http.Client.Stub(.{}) } {
+        http.ClientStubCtrl.on_post("/api/chat", status, body)
+        assert (try chat("orchard:2b", [prompt()])) == .Err(expected)
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "only the matching model's complete assistant text is returned" {
+    for data in ["", "{}", "not JSON", "$SAMPLE\n$SAMPLE",
+        SAMPLE.replace("assistant", "user"), SAMPLE.replace("orchard:2b", "other"),
+        SAMPLE.replace("A pear.", "  "), SAMPLE.replace("\"eval_count\":3", "\"error\":\"private\""),
+        SAMPLE.replace("\"eval_count\":3", "\"remote_model\":\"orchard\""),
+        SAMPLE.replace("\"eval_count\":3", "\"remote_host\":\"https://example.invalid\""),
+        SAMPLE.replace("\"role\":", "\"tool_calls\":[{}],\"role\":")] {
+        assert_error(200, data, .InvalidResponse)
+    }
+    assert_error(200, SAMPLE.replace("true", "false"), .Incomplete)
+    assert_error(200, SAMPLE.replace("stop", "length"), .Incomplete)
+}
+
+test "oversize output fails even when the response has valid JSON" {
+    assert_error(200, SAMPLE.replace("A pear.", std.text.repeat("x", 16385)), .ResponseTooLarge)
+    assert_error(200, std.text.repeat("x", 262145), .ResponseTooLarge)
+}
+
+test "a redirect, unavailable daemon or provider error never triggers a second request" {
+    assert_error(302, "private redirect", .Rejected { status: 302 })
+    assert_error(404, r#"{"error":"unknown model"}"#, .Rejected { status: 404 })
+    assert_error(429, "private message", .Unavailable { status: 429 })
+    assert_error(503, "private message", .Unavailable { status: 503 })
+    provide { http.Client.Stub(.{}) } {
+        http.ClientStubCtrl.on_error(.Post, .Any, .Timeout { phase: .Header })
+        assert (try chat("orchard:2b", [prompt()])) is .Err(.Timeout)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Post, .Any, .Connect { detail: "private detail" })
+        assert (try chat("orchard:2b", [prompt()])) is .Err(.Transport)
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
