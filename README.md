@@ -13,7 +13,7 @@ vamp check
 vamp test
 ```
 
-This creates `app/services/vamp_llm.blood`. To install the package alone, use `blood pkg add github:maplepreneur/vamp_llm@v0.0.2 --caps Clock,Fs,Net,Process,Random,Scheduler`.
+This creates `app/services/vamp_llm.blood`. To install the package alone, use `blood pkg add github:VampiricHQ/vamp_llm@v0.0.2 --caps Clock,Fs,Net,Process,Random,Scheduler`.
 
 For a local checkout, copy `package.blood`, `chat.blood` and `providers.blood` into `vendor/vamp_llm/`. Add `"vendor/vamp_llm"` to your workspace members, retain the generated HTTP grants and run `blood pkg add ./vendor/vamp_llm --caps Clock,Fs,Net,Process,Random,Scheduler`.
 
