@@ -1,0 +1,5 @@
+namespace vamp_llm.setup
+
+pub const SUMMARY: str = ""
+
+// The app selects a provider and supplies credentials at runtime.
