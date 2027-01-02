@@ -48,6 +48,6 @@ Run `blood test --engine native test/draft_tests.blood`. Try replacing `stop` wi
 
 - For hosted chat, set the protocol, full HTTPS endpoint and model together in the service. Choose `.OpenAI` for Chat Completions or a compatible gateway, or `.Anthropic` for Messages. Declare the name `VAMP_SECRET_LLM` in `config/credentials.json` and supply its value through server secrets. The configured host receives the credential and every supplied message.
 - For local Ollama, test `extension_chat` with an injected HTTP client. Use `vamp_llm.loopback_chat` with a trusted daemon at `127.0.0.1:11434`. Disable cloud features and verify the daemon settings before sending prompts.
-- For another JSON API, implement `vamp_llm.Adapter` and call `vamp_llm.chat_using`. The [custom adapter test](https://github.com/VampiricHQ/vamp_llm/blob/v0.0.2/adapter_tests.blood) shows the request and reply mapping.
+- For another JSON API, implement `vamp_llm.Adapter` and call `vamp_llm.chat_using`. The [custom adapter test](https://github.com/VampiricHQ/vamp_llm/blob/v0.0.3/adapter_tests.blood) shows the request and reply mapping.
 
 For a longer conversation, put an optional system instruction first, alternate user and assistant messages, and end with a user turn. Limit the history to 32 messages. This release handles one complete text response per call. Use fictional data for evaluation.

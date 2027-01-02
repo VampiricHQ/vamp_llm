@@ -1,6 +1,6 @@
 # vamp_llm
 
-Draft a support reply, summarize a ticket or answer a question inside a Vampiric app. Pass a model and a conversation to `vamp_llm.chat_with` and get one plain-text assistant message back. Your app chooses the provider, supplies its own key and decides which turns to keep. The extension runs on Blood 0.0.24.
+Draft a support reply, summarize a ticket or answer a question inside a Vampiric app. Pass a model and a conversation to `vamp_llm.chat_with` and get one plain-text assistant message back. Your app chooses the provider, supplies its own key and decides which turns to keep. The extension runs on Blood 0.0.30 (`v0.0.3`). For Blood 0.0.24 apps, pin `v0.0.2`.
 
 ## Install
 
@@ -15,7 +15,7 @@ vamp check
 vamp test
 ```
 
-This creates `app/services/vamp_llm.blood`. To install the package alone, use `blood pkg add github:VampiricHQ/vamp_llm@v0.0.2 --caps Clock,Fs,Net,Process,Random,Scheduler`.
+This creates `app/services/vamp_llm.blood`. To install the package alone, use `blood pkg add github:VampiricHQ/vamp_llm@v0.0.3 --caps Clock,Fs,Net,Process,Random,Scheduler`.
 
 For a local checkout, copy `package.blood`, `chat.blood` and `providers.blood` into `vendor/vamp_llm/`. Add `"vendor/vamp_llm"` to your workspace members, retain the generated HTTP grants and run `blood pkg add ./vendor/vamp_llm --caps Clock,Fs,Net,Process,Random,Scheduler`.
 
@@ -71,7 +71,7 @@ Call `vamp_llm.chat_using(adapter, endpoint, model, api_key, messages)`. Your ad
 
 ## Run Ollama locally
 
-Use `vamp_llm.loopback_chat(model, messages)` from a worker with `std.sys.Net`, `std.sys.Clock`, `std.sys.Poll`, `std.sys.Random` and `std.sys.TlsRoots`. This wrapper enables cleartext and private addresses only for [Ollama's chat API](https://docs.ollama.com/api/chat) at `http://127.0.0.1:11434/api/chat`. For offline tests call `vamp_llm.chat(model, messages)` with an HTTP stub. Neither function sends an API key.
+Use `vamp_llm.loopback_chat(model, messages)` from a worker with `std.sys.Net`, `std.sys.Clock`, `std.sys.Poll`, `std.sys.Random` and `std.sys.TlsRoots`. This wrapper enables cleartext and private addresses only for [Ollama's chat API](https://docs.ollama.com/api/chat) at `http://127.0.0.1:11434/api/chat` and disables TLS with `tls.Disabled`. For offline tests call `vamp_llm.chat(model, messages)` with an HTTP stub. Neither function sends an API key.
 
 Use synthetic data for evaluation. A loopback daemon can still route prompts to [Ollama Cloud](https://docs.ollama.com/api/introduction). [Disable cloud features](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features) with `OLLAMA_NO_CLOUD=1`, restart the daemon and confirm the setting in its logs. Choose an installed model using a simple ASCII name and optional tag up to 128 bytes. The returned model must match exactly. The adapter rejects names containing `cloud` and replies that declare an upstream model or host. Aliases can obscure remote routing and the response check happens after the prompt is sent.
 
