@@ -121,3 +121,54 @@ test "a redirect, unavailable daemon or provider error never triggers a second r
         assert http.ClientStubCtrl.request_count() == 2
     }
 }
+
+priv fn serve_one_chat(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    let peer = std.sys.Net.accept(listener) ?? return false
+    defer std.sys.Net.close_quiet(move peer)
+    let buf = std.bytes.Bytes.new()
+    let got_body = false
+    while buf.len() < 65_536u64 {
+        let n = match try std.sys.Net.recv_upto(peer, mut buf, 4096u64) {
+            .Ok(count) => count,
+            .Err(_) => break,
+        }
+        if n == 0u64 { break }
+        let raw = std.bytes.to_str(buf.view_of()) ?? ""
+        if raw.contains("\r\n\r\n") && raw.contains("Pick a fruit.") {
+            got_body = true
+            break
+        }
+    }
+    if !got_body { return false }
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    reply.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+    reply.push_str("${SAMPLE.len()}")
+    reply.push_str("\r\n\r\n")
+    reply.push_str(SAMPLE)
+    std.sys.Net.send(peer, reply.view_of()) ?? return false
+    true
+}
+
+@timeout(ms: 30_000)
+test "loopback_chat completes a real cleartext HTTP exchange over loopback with TLS disabled" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live,
+              std.sys.TlsRoots.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(11434u16), std.sys.ListenOptions { backlog: 4i32 })) {
+            .Ok(listener) => {
+                defer std.sys.Net.close_quiet(move listener)
+                let (served, res) = scope {
+                    let worker = fork { serve_one_chat(listener) }
+                    let res = try { loopback_chat("orchard:2b", [prompt()])? }
+                    let served = std.tasks.Task.join_ok<bool>(move worker)
+                    (served, res)
+                }
+                assert served
+                let reply = res?
+                assert reply.role == .Assistant && reply.content == "A pear."
+            },
+            .Err(_) => {
+                std.r#test.skip("loopback port 11434 is occupied by another local process")
+            },
+        }
+    }
+}

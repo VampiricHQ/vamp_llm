@@ -1,6 +1,9 @@
 Package {
     name: "vamp_llm"
-    version: "0.0.2"
+    version: "0.0.3"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
-    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+    ]
 }
